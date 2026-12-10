@@ -1,361 +1,443 @@
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <time.h>
 
-#define MAX_USERS 50
-#define MAX_LOG_RECORDS 100
-#define USER_FILE "users.dat"
-#define LOG_FILE "login_log.txt"
+#define MAX_USERS 100
+#define NAME_SIZE 50
+#define PASS_SIZE 50
+#define ANSWER_SIZE 50
+#define LOG_SIZE 200
 
-// STORAGE CLASS: extern (shared security configuration)
-extern const int MAX_ATTEMPTS;
-extern const int MIN_PASSWORD_LENGTH;
+/* extern: shared security configuration */
+extern int MAX_FAILED_ATTEMPTS;
 
-// UNION: holds either OTP data or security-question answer hash
-union AuthData {
-    char otp[7];
-    char answerHash[40];
-};
+/* union: stores one alternative authentication method at a time */
+typedef union {
+    unsigned long long securityAnswerHash;
+    int otpCode;
+} AuthData;
 
-// STRUCTURE: AccountStatus tracks failed attempts and lock state
-struct AccountStatus {
-    int failedCount;
+/* structures required by the project */
+typedef struct {
+    char username[NAME_SIZE];
+    unsigned long long passwordHash;
+    unsigned long long salt;
+    unsigned long long securityAnswerHash;
+    int authType;
+    int failedAttempts;
     int isLocked;
-    time_t lockedAt;
-};
+    int isLoggedIn;
+} AccountStatus;
 
-// STRUCTURE: User stores credentials, alt auth, and account status
-struct User {
-    char username[30];          // ARRAY: stores username
-    char passHash[65];          // ARRAY: stores hashed password (no plain text)
-    union AuthData alt;         // UNION: alternative auth data
-    int authType;               // 1 = OTP, 2 = Security Question
-    struct AccountStatus status;
-};
+typedef struct {
+    char username[NAME_SIZE];
+    unsigned long long passwordHash;
+    unsigned long long salt;
+    unsigned long long securityAnswerHash;
+    int authType;
+    AccountStatus status;
+} User;
 
-// STRUCTURE: LoginAttempt stores a single login event
-struct LoginAttempt {
-    char username[30];          // ARRAY: username for this attempt
-    char timestamp[25];         // ARRAY: formatted date/time
-    char result[10];            // ARRAY: SUCCESS, FAILED, or LOCKED
-};
+typedef struct {
+    char username[NAME_SIZE];
+    char activity[40];
+    char timestamp[25];
+    int attemptNumber;
+} LoginAttempt;
 
-// ARRAY: in-memory tables for users and login attempt records
-struct User users[MAX_USERS];
-int userCount = 0;
+/* arrays */
+User users[MAX_USERS];
+LoginAttempt loginAttempts[LOG_SIZE];
+int loginAttemptCount = 0;
 
-struct LoginAttempt attempts[MAX_LOG_RECORDS];
-int attemptCount = 0;
+/* function declarations */
+void readInput(char *text, int size);
+unsigned long long hashText(const char *text);
+unsigned long long hashPassword(const char *password, unsigned long long salt);
+int checkPasswordStrength(const char *password);
+int registerUser(User users[], int *count);
+int validateLogin(User *user, const char *password);
+void lockAccount(User *user);
+void recordFailure(User *user);
+void loginUser(User users[], int count);
+void saveUsers(User users[], int count);
+int loadUsers(User users[]);
+void logActivity(const char *username, const char *activity);
+void displayReport(void);
+void displayUsers(User users[], int count);
 
-// Helper: remove trailing newline from fgets input
-void trimNewline(char *str) { // POINTER: string passed by address
-    size_t len = strlen(str);
-    if (len > 0 && str[len - 1] == '\n') {
-        str[len - 1] = '\0';
+/* simple educational hash only; not suitable for real-world password storage */
+unsigned long long hashText(const char *text)
+{
+    unsigned long long hash;
+    int i;
+
+    hash = 14695981039346656037ULL;
+    for (i = 0; text[i] != '\0'; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= 1099511628211ULL;
     }
+    return hash;
 }
 
-// Helper: djb2 hash function (converts plain text into hash string)
-void hashString(const char *input, char *output) { // POINTERS: input and output strings
-    unsigned long hash = 5381;
-    int c;
-    while ((c = (unsigned char)*input++) != 0) {
-        hash = ((hash << 5) + hash) + (unsigned long)c;
-    }
-    sprintf(output, "%lu", hash);
+/* combine password with a user-specific salt consistently */
+unsigned long long hashPassword(const char *password, unsigned long long salt)
+{
+    char combined[PASS_SIZE + 40];
+    sprintf(combined, "%s%llu", password, salt);
+    return hashText(combined);
 }
 
-// Helper: get current timestamp string
-void getTimestamp(char *buffer, size_t size) { // POINTER: buffer
-    time_t now = time(NULL);
-    struct tm *t = localtime(&now);
-    if (t != NULL) {
-        strftime(buffer, size, "%Y-%m-%d %H:%M:%S", t);
+void readInput(char *text, int size)
+{
+    if (fgets(text, size, stdin) != NULL) {
+        text[strcspn(text, "\n")] = '\0';
     } else {
-        snprintf(buffer, size, "unknown-time");
+        text[0] = '\0';
     }
 }
 
-// FILE POINTER: load existing users from users.dat
-void loadUsers(void) {
-    FILE *fp = fopen(USER_FILE, "rb"); // FILE POINTER
-    if (fp == NULL) {
-        return; // File does not exist yet on first run
-    }
-    userCount = 0;
-    while (userCount < MAX_USERS && fread(&users[userCount], sizeof(struct User), 1, fp) == 1) {
-        userCount++;
-    }
-    fclose(fp);
-}
+int checkPasswordStrength(const char *password)
+{
+    int upper, lower, digit, special, i, score;
+    auto int length;
 
-// FILE POINTER: save all users to users.dat
-void saveUsers(void) {
-    FILE *fp = fopen(USER_FILE, "wb"); // FILE POINTER
-    if (fp == NULL) {
-        printf("Error: Could not open %s for writing.\n", USER_FILE);
-        return;
-    }
-    fwrite(users, sizeof(struct User), (size_t)userCount, fp);
-    fclose(fp);
-}
+    upper = lower = digit = special = score = 0;
+    length = (int)strlen(password);
 
-// FILE POINTER: append a login attempt to login_log.txt
-void logAttempt(struct LoginAttempt *a) { // POINTER: LoginAttempt struct
-    FILE *fp = fopen(LOG_FILE, "a"); // FILE POINTER
-    if (fp != NULL) {
-        fprintf(fp, "[%s] User: %-15s | Status: %s\n", a->timestamp, a->username, a->result);
-        fclose(fp);
-    }
-    if (attemptCount < MAX_LOG_RECORDS) {
-        attempts[attemptCount++] = *a;
-    }
-}
+    if (length >= 8) score++;
 
-// FUNCTION: evaluate password strength (returns 1 = Weak, 2 = Medium, 3 = Strong)
-int checkPasswordStrength(const char *pwd) { // POINTER: password string
-    // STORAGE CLASS: auto for temporary validation variables
-    auto int hasUpper = 0;
-    auto int hasLower = 0;
-    auto int hasDigit = 0;
-    auto int hasSpecial = 0;
-    auto int score = 0;
-    int len = (int)strlen(pwd);
-
-    for (int i = 0; i < len; i++) {
-        unsigned char ch = (unsigned char)pwd[i];
-        if (isupper(ch)) hasUpper = 1;
-        else if (islower(ch)) hasLower = 1;
-        else if (isdigit(ch)) hasDigit = 1;
-        else hasSpecial = 1;
+    for (i = 0; password[i] != '\0'; i++) {
+        unsigned char ch;
+        ch = (unsigned char)password[i];
+        if (isupper(ch)) upper = 1;
+        else if (islower(ch)) lower = 1;
+        else if (isdigit(ch)) digit = 1;
+        else special = 1;
     }
 
-    if (len >= MIN_PASSWORD_LENGTH) score++;
-    score += hasUpper + hasLower + hasDigit + hasSpecial;
+    score += upper + lower + digit + special;
 
-    if (len < MIN_PASSWORD_LENGTH || score <= 2) {
-        printf("Password Strength: Weak (need >= %d chars, upper, lower, digit, symbol)\n",
-               MIN_PASSWORD_LENGTH);
+    printf("\nPassword Strength: ");
+    if (length < 8 || score <= 2) {
+        printf("WEAK\n");
         return 1;
     } else if (score <= 4) {
-        printf("Password Strength: Medium\n");
+        printf("MEDIUM\n");
         return 2;
-    } else {
-        printf("Password Strength: Strong\n");
-        return 3;
     }
+
+    printf("STRONG\n");
+    return 3;
 }
 
-// FUNCTION: lock an account after repeated failures
-void lockAccount(struct AccountStatus *st, const char *username) { // POINTERS: status & username
-    st->isLocked = 1;
-    st->lockedAt = time(NULL);
-    printf("ACCOUNT LOCKED: '%s' exceeded %d failed login attempts.\n", username, MAX_ATTEMPTS);
-}
+void saveUsers(User userList[], int count)
+{
+    FILE *fp;
 
-// FUNCTION: register a new user
-void registerUser(struct User *u, const char *pwd) { // POINTERS: User record and password
-    char otpBuf[20];
-    char ansBuffer[50];
-    char choiceBuf[10];
-
-    hashString(pwd, u->passHash);
-    u->status.failedCount = 0;
-    u->status.isLocked = 0;
-    u->status.lockedAt = 0;
-
-    printf("Choose backup auth method (1 = OTP, 2 = Security Question): ");
-    fgets(choiceBuf, sizeof(choiceBuf), stdin);
-    u->authType = (choiceBuf[0] == '2') ? 2 : 1;
-
-    if (u->authType == 1) {
-        printf("Enter 6-digit backup OTP: ");
-        fgets(otpBuf, sizeof(otpBuf), stdin);
-        trimNewline(otpBuf);
-        snprintf(u->alt.otp, sizeof(u->alt.otp), "%s", otpBuf);
-    } else {
-        printf("Security Question - What is your favorite city? ");
-        fgets(ansBuffer, sizeof(ansBuffer), stdin);
-        trimNewline(ansBuffer);
-        hashString(ansBuffer, u->alt.answerHash);
-    }
-
-    users[userCount++] = *u;
-    saveUsers();
-    printf("User '%s' registered successfully!\n", u->username);
-}
-
-// FUNCTION: validate login credentials and track failed attempts
-void validateLogin(const char *name, const char *pwd) { // POINTERS: username and password
-    // STORAGE CLASS: static tracks total failed attempts across function calls
-    static int sessionFailedLogins = 0;
-
-    // STORAGE CLASS: register for fast loop iteration
-    register int i;
-    int foundIdx = -1;
-
-    for (i = 0; i < userCount; i++) {
-        if (strcmp(users[i].username, name) == 0) {
-            foundIdx = i;
-            break;
-        }
-    }
-
-    struct LoginAttempt attempt;
-    snprintf(attempt.username, sizeof(attempt.username), "%s", name);
-    getTimestamp(attempt.timestamp, sizeof(attempt.timestamp));
-
-    if (foundIdx == -1) {
-        sessionFailedLogins++;
-        strcpy(attempt.result, "FAILED");
-        logAttempt(&attempt);
-        printf("Login failed: User not found. (Session failed attempts: %d)\n", sessionFailedLogins);
-        return;
-    }
-
-    struct User *u = &users[foundIdx]; // POINTER: points to matched user record
-
-    if (u->status.isLocked) {
-        strcpy(attempt.result, "LOCKED");
-        logAttempt(&attempt);
-        printf("Access denied: Account '%s' is LOCKED.\n", u->username);
-        return;
-    }
-
-    // STORAGE CLASS: auto for temporary hash comparison
-    auto char inputHash[65];
-    hashString(pwd, inputHash);
-
-    if (strcmp(u->passHash, inputHash) == 0) {
-        u->status.failedCount = 0;
-        saveUsers();
-        strcpy(attempt.result, "SUCCESS");
-        logAttempt(&attempt);
-        printf("Login successful! Welcome, %s.\n", u->username);
-    } else {
-        u->status.failedCount++;
-        sessionFailedLogins++;
-        if (u->status.failedCount >= MAX_ATTEMPTS) {
-            lockAccount(&u->status, u->username);
-            strcpy(attempt.result, "LOCKED");
-        } else {
-            strcpy(attempt.result, "FAILED");
-            printf("Invalid password. Attempts remaining: %d (Session failures: %d)\n",
-                   MAX_ATTEMPTS - u->status.failedCount, sessionFailedLogins);
-        }
-        saveUsers();
-        logAttempt(&attempt);
-    }
-}
-
-// FILE POINTER: display login activity report from login_log.txt
-void viewLoginReport(void) {
-    FILE *fp = fopen(LOG_FILE, "r"); // FILE POINTER
-    char line[128];
-
-    printf("\n--- Login Activity Report ---\n");
+    fp = fopen("users.dat", "wb");
     if (fp == NULL) {
-        printf("No login attempts recorded yet.\n");
+        printf("Error: Could not save user records.\n");
         return;
     }
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        printf("%s", line);
-    }
+
+    fwrite(userList, sizeof(User), count, fp);
     fclose(fp);
 }
 
-int main(void) {
-    char choiceBuf[10];
-    int choice = 0;
+int loadUsers(User userList[])
+{
+    FILE *fp;
+    int count;
 
-    loadUsers();
+    fp = fopen("users.dat", "rb");
+    if (fp == NULL) return 0;
 
-    while (1) {
-        printf("\n=== Password Security & User Authentication ===\n");
-        printf("1. Register\n");
-        printf("2. Login\n");
-        printf("3. View login report\n");
-        printf("4. Exit\n");
-        printf("Enter choice: ");
+    count = (int)fread(userList, sizeof(User), MAX_USERS, fp);
+    fclose(fp);
+    return count;
+}
 
-        if (fgets(choiceBuf, sizeof(choiceBuf), stdin) == NULL) {
+void logActivity(const char *username, const char *activity)
+{
+    FILE *fp;
+    LoginAttempt entry;
+    time_t now;
+    struct tm *timeInfo;
+
+    fp = fopen("activity.txt", "a");
+    if (fp == NULL) {
+        printf("Warning: Could not open activity log.\n");
+        return;
+    }
+
+    now = time(NULL);
+    timeInfo = localtime(&now);
+
+    memset(&entry, 0, sizeof(entry));
+    strncpy(entry.username, username, NAME_SIZE - 1);
+    strncpy(entry.activity, activity, sizeof(entry.activity) - 1);
+    if (timeInfo != NULL)
+        strftime(entry.timestamp, sizeof(entry.timestamp), "%Y-%m-%d %H:%M:%S", timeInfo);
+    else
+        strcpy(entry.timestamp, "time-unavailable");
+
+    loginAttemptCount++;
+    entry.attemptNumber = loginAttemptCount;
+
+    if (loginAttemptCount <= LOG_SIZE)
+        loginAttempts[loginAttemptCount - 1] = entry;
+
+    fprintf(fp, "%d | %s | %s | %s\n",
+            entry.attemptNumber, entry.timestamp, entry.username, entry.activity);
+    fclose(fp);
+}
+
+void lockAccount(User *user)
+{
+    if (user->status.failedAttempts >= MAX_FAILED_ATTEMPTS &&
+        user->status.isLocked == 0) {
+        user->status.isLocked = 1;
+        printf("\nACCOUNT LOCKED! Maximum failed attempts reached.\n");
+        logActivity(user->username, "ACCOUNT LOCKED");
+    }
+}
+
+void recordFailure(User *user)
+{
+    user->status.failedAttempts++;
+    printf("\nIncorrect credentials. Failed attempts: %d/%d\n",
+           user->status.failedAttempts, MAX_FAILED_ATTEMPTS);
+    logActivity(user->username, "FAILED LOGIN");
+    lockAccount(user);
+}
+
+int validateLogin(User *user, const char *password)
+{
+    static int totalFailedLogins = 0;
+    totalFailedLogins++;
+
+    if (user->status.isLocked) {
+        printf("\nThis account is locked.\n");
+        return 0;
+    }
+
+    if (hashPassword(password, user->salt) == user->passwordHash) {
+        user->status.failedAttempts = 0;
+        printf("\nPassword verified successfully!\n");
+        return 1;
+    }
+
+    recordFailure(user);
+    return 0;
+}
+
+int registerUser(User userList[], int *count)
+{
+    char password[PASS_SIZE];
+    char answer[ANSWER_SIZE];
+    int i;
+    User *newUser;
+    AuthData auth;
+
+    if (*count >= MAX_USERS) {
+        printf("\nUser limit reached!\n");
+        return 0;
+    }
+
+    newUser = &userList[*count];
+
+    printf("\n========== USER REGISTRATION ==========\n");
+    printf("Enter username: ");
+    readInput(newUser->username, NAME_SIZE);
+
+    if (strlen(newUser->username) == 0) {
+        printf("Username cannot be empty.\n");
+        return 0;
+    }
+
+    for (i = 0; i < *count; i++) {
+        if (strcmp(userList[i].username, newUser->username) == 0) {
+            printf("Username already exists!\n");
+            return 0;
+        }
+    }
+
+    printf("Enter password: ");
+    readInput(password, PASS_SIZE);
+
+    if (strlen(password) == 0 || checkPasswordStrength(password) != 3) {
+        printf("Registration cancelled. Please use a strong password.\n");
+        return 0;
+    }
+
+    newUser->salt = hashText(newUser->username);
+    newUser->passwordHash = hashPassword(password, newUser->salt);
+
+    printf("Enter security question answer: ");
+    readInput(answer, ANSWER_SIZE);
+    if (strlen(answer) == 0) {
+        printf("Security answer cannot be empty.\n");
+        return 0;
+    }
+
+    auth.securityAnswerHash = hashText(answer);
+    newUser->securityAnswerHash = auth.securityAnswerHash;
+    newUser->authType = 1;
+
+    memset(&newUser->status, 0, sizeof(AccountStatus));
+    strcpy(newUser->status.username, newUser->username);
+    newUser->status.passwordHash = newUser->passwordHash;
+    newUser->status.salt = newUser->salt;
+    newUser->status.securityAnswerHash = newUser->securityAnswerHash;
+    newUser->status.authType = newUser->authType;
+
+    (*count)++;
+    saveUsers(userList, *count);
+    logActivity(newUser->username, "REGISTERED");
+    printf("\nRegistration successful!\n");
+    return 1;
+}
+
+void loginUser(User userList[], int count)
+{
+    char username[NAME_SIZE];
+    char password[PASS_SIZE];
+    char answer[ANSWER_SIZE];
+    User *currentUser;
+    int i;
+
+    currentUser = NULL;
+
+    printf("\n========== USER LOGIN ==========\n");
+    printf("Enter username: ");
+    readInput(username, NAME_SIZE);
+    printf("Enter password: ");
+    readInput(password, PASS_SIZE);
+
+    for (i = 0; i < count; i++) {
+        if (strcmp(userList[i].username, username) == 0) {
+            currentUser = &userList[i];
             break;
         }
-        if (sscanf(choiceBuf, "%d", &choice) != 1) {
-            printf("Invalid input. Enter 1-4.\n");
+    }
+
+    if (currentUser == NULL) {
+        printf("\nUser not found!\n");
+        logActivity(username, "UNKNOWN USER LOGIN");
+        return;
+    }
+
+    if (!validateLogin(currentUser, password)) {
+        saveUsers(userList, count);
+        return;
+    }
+
+    printf("Enter security question answer: ");
+    readInput(answer, ANSWER_SIZE);
+
+    if (hashText(answer) != currentUser->securityAnswerHash) {
+        printf("\nSecurity answer incorrect!\n");
+        recordFailure(currentUser);
+        saveUsers(userList, count);
+        return;
+    }
+
+    currentUser->status.isLoggedIn = 1;
+    printf("\nLOGIN SUCCESSFUL! Welcome, %s.\n", username);
+    logActivity(username, "SUCCESSFUL LOGIN");
+    currentUser->status.isLoggedIn = 0;
+    saveUsers(userList, count);
+}
+
+void displayUsers(User userList[], int count)
+{
+    int i;
+
+    printf("\n========== REGISTERED USERS ==========\n");
+    if (count == 0) {
+        printf("No registered users.\n");
+        return;
+    }
+
+    for (i = 0; i < count; i++) {
+        printf("\nUsername: %s", userList[i].username);
+        printf("\nAccount Status: %s",
+               userList[i].status.isLocked ? "LOCKED" : "ACTIVE");
+        printf("\nFailed Attempts: %d\n",
+               userList[i].status.failedAttempts);
+    }
+}
+
+void displayReport(void)
+{
+    FILE *fp;
+    char line[LOG_SIZE];
+
+    fp = fopen("activity.txt", "r");
+    printf("\n========== LOGIN ACTIVITY REPORT ==========\n");
+
+    if (fp == NULL) {
+        printf("No activity records found.\n");
+        return;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL)
+        printf("%s", line);
+
+    fclose(fp);
+}
+
+int main(void)
+{
+    int count, choice;
+    char choiceText[20];
+
+    count = loadUsers(users);
+
+    do {
+        printf("\n==============================================\n");
+        printf("   PASSWORD SECURITY AND AUTHENTICATION SYSTEM\n");
+        printf("==============================================\n");
+        printf("1. Register User\n");
+        printf("2. User Login\n");
+        printf("3. Display Registered Users\n");
+        printf("4. Login Activity Report\n");
+        printf("5. Exit\n");
+        printf("Enter your choice: ");
+
+        readInput(choiceText, sizeof(choiceText));
+        if (sscanf(choiceText, "%d", &choice) != 1) {
+            printf("Invalid input! Enter a number from 1 to 5.\n");
+            choice = 0;
             continue;
         }
 
-        if (choice == 1) {
-            if (userCount >= MAX_USERS) {
-                printf("User limit reached.\n");
-                continue;
-            }
-            struct User newUser;
-            char pwd[50];
-            memset(&newUser, 0, sizeof(newUser));
-
-            printf("Enter username: ");
-            fgets(newUser.username, sizeof(newUser.username), stdin);
-            trimNewline(newUser.username);
-
-            if (newUser.username[0] == '\0') {
-                printf("Username cannot be empty.\n");
-                continue;
-            }
-
-            // STORAGE CLASS: register for duplicate check loop
-            register int i;
-            int exists = 0;
-            for (i = 0; i < userCount; i++) {
-                if (strcmp(users[i].username, newUser.username) == 0) {
-                    exists = 1;
-                    break;
-                }
-            }
-            if (exists) {
-                printf("Username already exists!\n");
-                continue;
-            }
-
-            printf("Enter password: ");
-            fgets(pwd, sizeof(pwd), stdin);
-            trimNewline(pwd);
-
-            if (checkPasswordStrength(pwd) == 1) {
-                printf("Registration rejected: Password is too Weak.\n");
-                continue;
-            }
-            registerUser(&newUser, pwd);
-
-        } else if (choice == 2) {
-            char name[30], pwd[50];
-            printf("Enter username: ");
-            fgets(name, sizeof(name), stdin);
-            trimNewline(name);
-
-            printf("Enter password: ");
-            fgets(pwd, sizeof(pwd), stdin);
-            trimNewline(pwd);
-
-            validateLogin(name, pwd);
-
-        } else if (choice == 3) {
-            viewLoginReport();
-
-        } else if (choice == 4) {
-            printf("Exiting...\n");
-            break;
-
-        } else {
-            printf("Please choose between 1 and 4.\n");
+        switch (choice) {
+            case 1:
+                registerUser(users, &count);
+                break;
+            case 2:
+                loginUser(users, count);
+                break;
+            case 3:
+                displayUsers(users, count);
+                break;
+            case 4:
+                displayReport();
+                break;
+            case 5:
+                printf("\nThank you for using our system!\n");
+                break;
+            default:
+                printf("\nInvalid choice! Try again.\n");
         }
-    }
+    } while (choice != 5);
 
     return 0;
 }
 
-// STORAGE CLASS: definitions for extern shared security config
-const int MAX_ATTEMPTS = 3;
-const int MIN_PASSWORD_LENGTH = 8;
+/* extern: shared security configuration definition */
+int MAX_FAILED_ATTEMPTS = 3;
